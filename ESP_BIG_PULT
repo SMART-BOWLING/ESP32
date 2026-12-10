@@ -6,23 +6,47 @@
 const char* ssid     = "TP-Link_515A";
 const char* password = "21857638";
 
-// ====== СТАТИЧЕСКИЙ IP (гостиная) ======
+// ====== СТАТИЧЕСКИЙ IP ======
 IPAddress STATIC_IP (192, 168, 1, 50);
 IPAddress GATEWAY   (192, 168, 1, 1);
 IPAddress SUBNET    (255, 255, 255, 0);
 IPAddress DNS1      (192, 168, 1, 1);
 IPAddress DNS2      (8, 8, 8, 8);
 
-// ====== Пины 2 MOSFET (гостиная) ======
-#define PIN_COLD  D5
-#define PIN_WARM  D6
+// ====== ПИНЫ (Wemos D1 Mini) ======
+// D5 = GPIO14 — PWM канал "холодный"
+// D6 = GPIO12 — PWM канал "тёплый"
+// D1 = GPIO5  — окно (IN1)
+// D2 = GPIO4  — ёлка (IN2)
+//
+// Если физически тёплая/холодная часть ленты поменяны местами —
+// поменяйте PIN_COLD и PIN_WARM:
+//   #define PIN_COLD  12
+//   #define PIN_WARM  14
+#define PIN_COLD  14   // D5 — холодный
+#define PIN_WARM  12   // D6 — тёплый
+#define PIN_IN1   5    // D1 — окно
+#define PIN_IN2   4    // D2 — ёлка
 
-#define PWM_RANGE 1023
+// ====== PWM ======
+#define PWM_FREQ   2000
+#define PWM_RANGE  1023
+
+// Калибровка каналов
+#define COLD_GAIN  1.00f
+#define WARM_GAIN  1.00f
+
+// Мёртвая зона: канал <= 2% считаем выключенным
+#define DEAD_ZONE_PCT 2
 
 // ====== EEPROM ======
 #define EE_BRIGHT      0
 #define EE_TONE        1
 #define EE_LAST_BRIGHT 2
+#define EE_IN1         3
+#define EE_IN2         4
+#define EE_MAGIC_ADDR  10
+#define EE_MAGIC_VAL   0xA5
 
 // ====== WiFi ======
 const unsigned long WIFI_INITIAL_TIMEOUT_MS = 30000;
@@ -42,14 +66,34 @@ int tonePercent   = 50;
 int coldPercent   = 0;
 int warmPercent   = 0;
 
+int lastBrightCache = 70;
+
+bool in1State = false;
+bool in2State = false;
+
 unsigned long lastSetMs   = 0;
 bool          savePending = false;
 const unsigned long SAVE_DELAY_MS = 2000;
+
+static int lastAppliedBright = -1;
+static int lastAppliedTone   = -1;
 
 static inline int gammaMap(int percent) {
   percent = constrain(percent, 0, 100);
   float g = pow(percent / 100.0f, 2.2f);
   return (int)(g * PWM_RANGE + 0.5f);
+}
+
+// ====== Жёсткое управление каналом ======
+static inline void setChannel(uint8_t pin, int percent) {
+  if (percent <= 0) {
+    digitalWrite(pin, LOW);
+    analogWrite(pin, 0);
+    delayMicroseconds(1000);
+    analogWrite(pin, 0);
+  } else {
+    analogWrite(pin, gammaMap(percent));
+  }
 }
 
 void applyLight() {
@@ -59,44 +103,77 @@ void applyLight() {
   int c = (brightPercent * (100 - tonePercent)) / 100;
   int w = (brightPercent * tonePercent)        / 100;
 
-  coldPercent = c;
-  warmPercent = w;
+  if (c <= DEAD_ZONE_PCT) c = 0;
+  if (w <= DEAD_ZONE_PCT) w = 0;
 
-  analogWrite(PIN_COLD, gammaMap(c));
-  analogWrite(PIN_WARM, gammaMap(w));
+  int cOut = (int)(c * COLD_GAIN + 0.5f);
+  int wOut = (int)(w * WARM_GAIN + 0.5f);
 
-  Serial.printf("[LIGHT] bright=%d%% tone=%d%% -> cold=%d%% warm=%d%%\n",
-                brightPercent, tonePercent, coldPercent, warmPercent);
+  coldPercent = cOut;
+  warmPercent = wOut;
+
+  setChannel(PIN_COLD, cOut);
+  setChannel(PIN_WARM, wOut);
+
+  if (brightPercent != lastAppliedBright || tonePercent != lastAppliedTone) {
+    Serial.printf("[LIGHT] bright=%d%% tone=%d%% -> cold=%d%% warm=%d%%\n",
+                  brightPercent, tonePercent, coldPercent, warmPercent);
+    lastAppliedBright = brightPercent;
+    lastAppliedTone   = tonePercent;
+  }
+}
+
+void applyButtons() {
+  digitalWrite(PIN_IN1, in1State ? HIGH : LOW);
+  digitalWrite(PIN_IN2, in2State ? HIGH : LOW);
+  Serial.printf("[BTN] IN1(окно)=%d IN2(ёлка)=%d\n", in1State, in2State);
 }
 
 void saveAll() {
   EEPROM.write(EE_BRIGHT, (uint8_t)brightPercent);
   EEPROM.write(EE_TONE,   (uint8_t)tonePercent);
-  if (brightPercent > 0) {
-    EEPROM.write(EE_LAST_BRIGHT, (uint8_t)brightPercent);
-  }
+  EEPROM.write(EE_LAST_BRIGHT, (uint8_t)lastBrightCache);
+  EEPROM.write(EE_IN1, in1State ? 1 : 0);
+  EEPROM.write(EE_IN2, in2State ? 1 : 0);
+  EEPROM.write(EE_MAGIC_ADDR, EE_MAGIC_VAL);
   EEPROM.commit();
   Serial.println("[EEPROM] saved");
 }
 
 void loadAll() {
+  if (EEPROM.read(EE_MAGIC_ADDR) != EE_MAGIC_VAL) {
+    Serial.println("[EEPROM] magic mismatch — defaults");
+    brightPercent   = 70;
+    tonePercent     = 50;
+    lastBrightCache = 70;
+    in1State        = false;
+    in2State        = false;
+    return;
+  }
+
   uint8_t b  = EEPROM.read(EE_BRIGHT);
   uint8_t t  = EEPROM.read(EE_TONE);
   uint8_t lb = EEPROM.read(EE_LAST_BRIGHT);
+  uint8_t i1 = EEPROM.read(EE_IN1);
+  uint8_t i2 = EEPROM.read(EE_IN2);
 
   if (b > 100) b = 70;
   if (t > 100) t = 50;
   if (lb == 0 || lb > 100) lb = (b > 0 ? b : 70);
+  if (i1 > 1) i1 = 0;
+  if (i2 > 1) i2 = 0;
 
-  brightPercent = b;
-  tonePercent   = t;
-  Serial.printf("[EEPROM] loaded bright=%d tone=%d lastBright=%d\n", b, t, lb);
+  brightPercent   = b;
+  tonePercent     = t;
+  lastBrightCache = lb;
+  in1State        = (i1 == 1);
+  in2State        = (i2 == 1);
+  Serial.printf("[EEPROM] loaded bright=%d tone=%d lb=%d in1=%d in2=%d\n",
+                b, t, lb, in1State, in2State);
 }
 
 int getLastBright() {
-  uint8_t lb = EEPROM.read(EE_LAST_BRIGHT);
-  if (lb == 0 || lb > 100) return 70;
-  return lb;
+  return lastBrightCache;
 }
 
 // ================== WiFi HELPERS ==================
@@ -117,6 +194,9 @@ void connectWiFiWithTimeout(unsigned long timeoutMs) {
   Serial.print("[WiFi] Connecting to ");
   Serial.print(ssid);
   Serial.print(" ");
+
+  WiFi.disconnect();
+  delay(100);
   WiFi.begin(ssid, password);
 
   unsigned long start = millis();
@@ -173,6 +253,8 @@ void maintainWiFi() {
 
   if (millis() - lastWiFiRetryMs > WIFI_RETRY_INTERVAL_MS) {
     Serial.println("[WiFi] Retry STA...");
+    WiFi.disconnect();
+    delay(50);
     WiFi.begin(ssid, password);
     lastWiFiRetryMs = millis();
   }
@@ -194,8 +276,26 @@ void sendCORS() {
   server.sendHeader("Cache-Control", "no-store");
 }
 
+// ================== ВАЛИДАЦИЯ ==================
+static bool parsePercent(const String& s, int& out) {
+  if (s.length() == 0 || s.length() > 3) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    if (!isDigit(s[i])) return false;
+  }
+  long v = s.toInt();
+  if (v < 0 || v > 100) return false;
+  out = (int)v;
+  return true;
+}
+
+static bool parseBit(const String& s, bool& out) {
+  if (s.length() != 1) return false;
+  if (s[0] != '0' && s[0] != '1') return false;
+  out = (s[0] == '1');
+  return true;
+}
+
 // ================== SVG / MANIFEST / HTML ==================
-// Новая иконка: только две толстые дуги и ползунки
 const char ICON_SVG[] PROGMEM = R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <rect width="512" height="512" rx="100" fill="#12151c"/>
   <path d="M 256 60 A 196 196 0 0 0 60 256" fill="none" stroke="#ffb43a" stroke-width="36" stroke-linecap="round"/>
@@ -330,24 +430,10 @@ body{
 .temp-track{fill:none;stroke:#293041;stroke-width:7;stroke-linecap:round;opacity:.7}
 .temp-spectrum path{fill:none;stroke-width:8;stroke-linecap:butt}
 .temp-thumb{fill:#ffd7aa;stroke:#fff;stroke-width:3;pointer-events:auto;cursor:grab;filter:drop-shadow(0 0 8px #ffd7aa)}
-.bottom{flex:none}
-.range{
-  appearance:none;width:100%;margin:0;height:10px;border-radius:999px;
-  background:linear-gradient(90deg,#ff955a,#ffd49c 34%,#fff1de 55%,#bbdfff 76%,#79b1ff);
-  border:1px solid #ffffff2e;
-}
-.range::-webkit-slider-thumb{
-  appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;border:4px solid #171d29;
-  box-shadow:0 0 0 2px #ffffffbb,0 4px 10px rgba(0,0,0,.5);
-}
-.range::-moz-range-thumb{
-  width:12px;height:12px;border-radius:50%;background:#fff;border:4px solid #171d29;
-  box-shadow:0 0 0 2px #ffffffbb,0 4px 10px rgba(0,0,0,.5);
-}
 .card[data-name="main"] .dial-wrap{padding:0;margin-top:-20px}
 .card[data-name="main"] .dial{width:min(100%,43svh,370px);width:min(100cqw,100cqh,370px)}
 .card.secondary .dial-wrap{margin-top:-14px}
-.card.off .dial-wrap{opacity:.34;filter:grayscale(1);pointer-events:none}
+.card.off .dial-wrap{opacity:.34;filter:grayscale(1)}
 @media (max-width:380px){
   .card{padding:10px 10px 8px;border-radius:21px}
   .name{font-size:11px}
@@ -357,6 +443,52 @@ body{
 @media (max-height:650px){
   .card{padding:7px 10px 4px}.top{margin-bottom:0}.grid{gap:7px}.dial-wrap{margin-top:-10px}
   .card[data-name="main"] .dial-wrap{margin-top:-14px}
+}
+
+.side-buttons{
+  position:absolute;
+  right:10px;
+  top:50%;
+  transform:translateY(-50%);
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  z-index:5;
+  pointer-events:none;
+}
+.btn-round{
+  width:42px;
+  height:42px;
+  border-radius:50%;
+  border:1px solid #ffffff22;
+  background:radial-gradient(circle at 35% 30%, #232b3d, #141a26 70%);
+  color:#aeb8cc;
+  cursor:pointer;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  font-family:inherit;
+  position:relative;
+  transition:background .2s, color .2s, transform .08s, border-color .2s;
+  padding:0;
+  pointer-events:auto;
+}
+.btn-round:active{transform:scale(.92)}
+.btn-round svg{width:22px;height:22px;display:block}
+.btn-round.on{
+  background:#f4f7ff;
+  color:#0b0e16;
+  border-color:#ffffff;
+  box-shadow:0 0 18px rgba(255,255,255,.45);
+}
+@media (max-width:380px){
+  .side-buttons{right:8px;gap:8px}
+  .btn-round{width:38px;height:38px}
+  .btn-round svg{width:20px;height:20px}
+}
+@media (max-height:650px){
+  .side-buttons{right:8px;gap:7px}
+  .btn-round{width:36px;height:36px}
 }
 </style>
 </head>
@@ -377,6 +509,21 @@ body{
         <button class="toggle on" type="button" aria-label="Переключить основной свет" aria-pressed="true"></button>
       </div>
 
+      <div class="side-buttons">
+        <button class="btn-round" id="btnIN1" type="button" aria-label="Окно" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="12" y1="3" x2="12" y2="21"></line>
+          </svg>
+        </button>
+        <button class="btn-round" id="btnIN2" type="button" aria-label="Ёлка" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2 L17 9 L14.5 9 L19 16 L15.5 16 L20 23 L4 23 L8.5 16 L5 16 L9.5 9 L7 9 Z"></path>
+          </svg>
+        </button>
+      </div>
+
       <div class="dial-wrap">
         <div class="dial main-dial" role="slider" tabindex="0" aria-label="Яркость основного света" aria-valuemin="0" aria-valuemax="100" aria-valuenow="72">
           <svg viewBox="0 0 240 240" aria-hidden="true">
@@ -387,13 +534,6 @@ body{
 
           <div class="temp-hit" role="slider" tabindex="0" aria-label="Оттенок света в гостиной" aria-valuemin="2700" aria-valuemax="6500" aria-valuenow="3800">
             <svg viewBox="0 0 240 240" aria-hidden="true">
-              <defs>
-                <linearGradient id="tempGrad" x1="12%" y1="50%" x2="88%" y2="50%">
-                  <stop offset="0%" stop-color="#ff955a"></stop>
-                  <stop offset="45%" stop-color="#ffe1bf"></stop>
-                  <stop offset="100%" stop-color="#86bcff"></stop>
-                </linearGradient>
-              </defs>
               <path class="temp-track"></path>
               <g class="temp-spectrum"></g>
               <circle class="temp-thumb" r="7"></circle>
@@ -460,14 +600,13 @@ body{
     var p=tempPoint(a),q=tempPoint(b);
     return 'M '+p.x+' '+p.y+' A '+TEMP_R+' '+TEMP_R+' 0 '+(b-a>180?1:0)+' 1 '+q.x+' '+q.y;
   }
-
   function kelvinToTone(k){
     var n=(clamp(k,TEMP_MIN,TEMP_MAX)-TEMP_MIN)/(TEMP_MAX-TEMP_MIN);
-    return Math.round((1-n)*100);
+    return (1-n)*100;
   }
   function toneToKelvin(t){
     var n=1-clamp(t,0,100)/100;
-    return Math.round((TEMP_MIN+n*(TEMP_MAX-TEMP_MIN))/100)*100;
+    return TEMP_MIN+n*(TEMP_MAX-TEMP_MIN);
   }
   function mixColor(a,b,t){
     var x=parseInt(a.slice(1),16), y=parseInt(b.slice(1),16);
@@ -476,6 +615,13 @@ body{
     });
     return '#'+c.map(function(v){return v.toString(16).padStart(2,'0');}).join('');
   }
+  function pointerAngleDeg(e, el){
+    var r = el.getBoundingClientRect();
+    var x = (e.clientX - r.left) / r.width  * 240 - CENTER;
+    var y = (e.clientY - r.top ) / r.height * 240 - CENTER;
+    return (Math.atan2(x, -y) * 180 / Math.PI + 360) % 360;
+  }
+  function angleDelta(a, b){ return ((a - b + 540) % 360) - 180; }
 
   var cardMain=document.querySelector('.card[data-name="main"]');
   var dialMain=cardMain.querySelector('.dial');
@@ -491,13 +637,9 @@ body{
   var tempThumb=cardMain.querySelector('.temp-thumb');
   var tempSpec=cardMain.querySelector('.temp-spectrum');
 
-  var b1=parseInt(localStorage.getItem('p1_bright')||'70',10);
-  if(isNaN(b1)||b1<0||b1>100) b1=70;
-  var t1=parseInt(localStorage.getItem('p1_tone')||'50',10);
-  if(isNaN(t1)||t1<0||t1>100) t1=50;
-  var lastB1=parseInt(localStorage.getItem('p1_lastBright')||'70',10);
-  if(isNaN(lastB1)||lastB1<=0||lastB1>100) lastB1=(b1>0?b1:70);
-  var tempK=toneToKelvin(t1);
+  var b1=72.0, lastB1=72.0;
+  var tempK=3800.0;
+  var t1=kelvinToTone(tempK);
 
   trackMain.setAttribute('d', arcPath(START, START+SPAN));
   tempTrack.setAttribute('d', tempArcPath(TEMP_START, TEMP_START+TEMP_SPAN));
@@ -536,15 +678,17 @@ body{
     toggleMain.setAttribute('aria-pressed', on?'true':'false');
     statTxtMain.textContent = on?'Вкл':'Выкл';
 
-    var angle=START+SPAN*b1/100;
+    var angle=START+SPAN*(b1/100);
     var p=point(angle);
-    progMain.setAttribute('d', b1===0 ? 'M '+point(START).x+' '+point(START).y : arcPath(START,angle));
+    progMain.setAttribute('d', b1<=0 ? 'M '+point(START).x+' '+point(START).y : arcPath(START,angle));
     thumbMain.setAttribute('cx',p.x); thumbMain.setAttribute('cy',p.y);
-    valMain.innerHTML=b1+'<span>%</span>';
-    statValMain.textContent=b1+'%';
-    dialMain.setAttribute('aria-valuenow', String(b1));
 
-    var level=(on?b1:0)/100;
+    var shown=Math.round(b1);
+    valMain.innerHTML=shown+'<span>%</span>';
+    statValMain.textContent=shown+'%';
+    dialMain.setAttribute('aria-valuenow', String(shown));
+
+    var level=(on?clamp(b1/100,0,1):0);
     document.body.style.setProperty('--main-level', String(Math.max(.06,level)));
     document.body.style.setProperty('--bg-lift', String(level));
 
@@ -552,7 +696,7 @@ body{
     var ta=TEMP_START+TEMP_SPAN*norm;
     var tp=tempPoint(ta);
     tempThumb.setAttribute('cx',tp.x); tempThumb.setAttribute('cy',tp.y);
-    tempHit.setAttribute('aria-valuenow', String(tempK));
+    tempHit.setAttribute('aria-valuenow', String(Math.round(tempK/100)*100));
 
     var col = tempK<4000
       ? mixColor('#ff9855','#ffe4bd',(tempK-2700)/1300)
@@ -564,6 +708,123 @@ body{
       'radial-gradient(circle at 24% 18%, '+col+'ee 0, '+col+'77 18%, transparent 42%),'+
       'radial-gradient(circle at 50% 45%, rgba(255,245,232,.24) 0, rgba(255,245,232,0) 52%)';
   }
+
+  var dragging=false, activePointerId=null;
+  var dragStartValue=0, dragPrevAngle=0, dragAccum=0;
+
+  function isOnThumb(e){
+    var r=dialMain.getBoundingClientRect();
+    var p=point(START+SPAN*(b1/100));
+    var tx=r.left+(p.x/240)*r.width;
+    var ty=r.top+(p.y/240)*r.height;
+    var tol=e.pointerType==='touch'?28:16;
+    return Math.hypot(e.clientX-tx,e.clientY-ty)<=tol;
+  }
+  dialMain.addEventListener('pointerdown', function(e){
+    if(dragging||!isOnThumb(e)) return;
+    e.preventDefault();
+    dragging=true; activePointerId=e.pointerId;
+    dragStartValue=b1;
+    dragPrevAngle=pointerAngleDeg(e, dialMain);
+    dragAccum=0;
+    dialMain.setPointerCapture(e.pointerId);
+  });
+  dialMain.addEventListener('pointermove', function(e){
+    if(!dragging||e.pointerId!==activePointerId) return;
+    e.preventDefault();
+    var a = pointerAngleDeg(e, dialMain);
+    dragAccum += angleDelta(a, dragPrevAngle);
+    dragPrevAngle = a;
+    var nv = dragStartValue + (dragAccum / SPAN) * 100;
+    b1 = clamp(nv, 0, 100);
+    if(b1>0) lastB1=b1;
+    renderMain();
+    queueMainLive(b1, t1);
+  });
+  function stopMainDrag(e){
+    if(e.pointerId!==activePointerId) return;
+    dragging=false; activePointerId=null;
+    if(dialMain.hasPointerCapture(e.pointerId)) dialMain.releasePointerCapture(e.pointerId);
+    queueMain(b1, t1);
+  }
+  ['pointerup','pointercancel','lostpointercapture'].forEach(function(t){
+    dialMain.addEventListener(t, stopMainDrag);
+  });
+  dialMain.addEventListener('keydown', function(e){
+    var next=b1, handled=true;
+    switch(e.key){
+      case 'ArrowUp': case 'ArrowRight': next+=1; break;
+      case 'ArrowDown': case 'ArrowLeft': next-=1; break;
+      case 'PageUp': next+=10; break;
+      case 'PageDown': next-=10; break;
+      case 'Home': next=0; break;
+      case 'End': next=100; break;
+      default: handled=false;
+    }
+    if(!handled) return;
+    e.preventDefault();
+    b1=clamp(next,0,100);
+    if(b1>0) lastB1=b1;
+    renderMain(); queueMain(b1,t1);
+  });
+
+  var tempDragging=false, tempPointerId=null;
+  var tempDragStartK=0, tempPrevAngle=0, tempAccum=0;
+
+  function isOnTempThumb(e){
+    var r=tempHit.getBoundingClientRect();
+    var norm=(clamp(tempK,TEMP_MIN,TEMP_MAX)-TEMP_MIN)/(TEMP_MAX-TEMP_MIN);
+    var p=tempPoint(TEMP_START+TEMP_SPAN*norm);
+    var tx=r.left+(p.x/240)*r.width;
+    var ty=r.top+(p.y/240)*r.height;
+    var tol=e.pointerType==='touch'?26:14;
+    return Math.hypot(e.clientX-tx,e.clientY-ty)<=tol;
+  }
+  tempHit.addEventListener('pointerdown', function(e){
+    if(tempDragging||!isOnTempThumb(e)) return;
+    e.preventDefault();
+    tempDragging=true; tempPointerId=e.pointerId;
+    tempDragStartK=tempK;
+    tempPrevAngle=pointerAngleDeg(e, tempHit);
+    tempAccum=0;
+    tempHit.setPointerCapture(e.pointerId);
+  });
+  tempHit.addEventListener('pointermove', function(e){
+    if(!tempDragging||e.pointerId!==tempPointerId) return;
+    e.preventDefault();
+    var a = pointerAngleDeg(e, tempHit);
+    tempAccum += angleDelta(a, tempPrevAngle);
+    tempPrevAngle = a;
+    var k = tempDragStartK + (tempAccum / TEMP_SPAN) * (TEMP_MAX - TEMP_MIN);
+    tempK = clamp(k, TEMP_MIN, TEMP_MAX);
+    t1 = kelvinToTone(tempK);
+    renderMain();
+    queueMainLive(b1, t1);
+  });
+  function stopTempDrag(e){
+    if(e.pointerId!==tempPointerId) return;
+    tempDragging=false; tempPointerId=null;
+    if(tempHit.hasPointerCapture(e.pointerId)) tempHit.releasePointerCapture(e.pointerId);
+    queueMain(b1, t1);
+  }
+  ['pointerup','pointercancel','lostpointercapture'].forEach(function(t){
+    tempHit.addEventListener(t, stopTempDrag);
+  });
+  tempHit.addEventListener('keydown', function(e){
+    var next=tempK, handled=true;
+    switch(e.key){
+      case 'ArrowLeft': case 'ArrowDown': next-=100; break;
+      case 'ArrowRight': case 'ArrowUp': next+=100; break;
+      case 'Home': next=TEMP_MIN; break;
+      case 'End': next=TEMP_MAX; break;
+      default: handled=false;
+    }
+    if(!handled) return;
+    e.preventDefault();
+    tempK=clamp(next,TEMP_MIN,TEMP_MAX);
+    t1=kelvinToTone(tempK);
+    renderMain(); queueMain(b1,t1);
+  });
 
   var pending1=null, inFlight1=false;
   function sendMainNow(bright,tone){
@@ -580,134 +841,17 @@ body{
     pending1={b:bright,t:tone};
     if(!inFlight1){ var x=pending1; pending1=null; sendMainNow(x.b,x.t); }
   }
+  var lastSendMainMs=0;
+  function queueMainLive(bright,tone){
+    var now=Date.now();
+    if(now-lastSendMainMs<90) return;
+    lastSendMainMs=now;
+    queueMain(bright,tone);
+  }
 
-  var dragging=false, activePointerId=null;
-  function isOnThumb(e){
-    var r=dialMain.getBoundingClientRect();
-    var p=point(START+SPAN*b1/100);
-    var tx=r.left+(p.x/240)*r.width;
-    var ty=r.top+(p.y/240)*r.height;
-    var tol=e.pointerType==='touch'?25:15;
-    return Math.hypot(e.clientX-tx,e.clientY-ty)<=tol;
-  }
-  function pointerToValue(e){
-    var r=dialMain.getBoundingClientRect();
-    var x=(e.clientX-r.left)/r.width*240-CENTER;
-    var y=(e.clientY-r.top)/r.height*240-CENTER;
-    var angle=(Math.atan2(x,-y)*180/Math.PI+360)%360;
-    var delta=(angle-START+360)%360;
-    if(delta>SPAN) return ((360-delta)<(delta-SPAN))?0:100;
-    return clamp(Math.round(delta/SPAN*100),0,100);
-  }
-  dialMain.addEventListener('pointerdown', function(e){
-    if(b1<=0||dragging||!isOnThumb(e)) return;
-    e.preventDefault(); dragging=true; activePointerId=e.pointerId;
-    dialMain.setPointerCapture(e.pointerId);
-  });
-  dialMain.addEventListener('pointermove', function(e){
-    if(!dragging||e.pointerId!==activePointerId) return;
-    e.preventDefault();
-    b1=pointerToValue(e);
-    if(b1>0){ lastB1=b1; localStorage.setItem('p1_lastBright',String(b1)); }
-    localStorage.setItem('p1_bright',String(b1));
-    renderMain(); queueMain(b1,t1);
-  });
-  function stopMainDrag(e){
-    if(e.pointerId!==activePointerId) return;
-    dragging=false; activePointerId=null;
-    if(dialMain.hasPointerCapture(e.pointerId)) dialMain.releasePointerCapture(e.pointerId);
-  }
-  ['pointerup','pointercancel','lostpointercapture'].forEach(function(t){
-    dialMain.addEventListener(t, stopMainDrag);
-  });
-  dialMain.addEventListener('keydown', function(e){
-    if(b1<=0) return;
-    var next=b1, handled=true;
-    switch(e.key){
-      case 'ArrowUp': case 'ArrowRight': next+=1; break;
-      case 'ArrowDown': case 'ArrowLeft': next-=1; break;
-      case 'PageUp': next+=10; break;
-      case 'PageDown': next-=10; break;
-      case 'Home': next=0; break;
-      case 'End': next=100; break;
-      default: handled=false;
-    }
-    if(!handled) return;
-    e.preventDefault();
-    b1=clamp(next,0,100);
-    if(b1>0){ lastB1=b1; localStorage.setItem('p1_lastBright',String(b1)); }
-    localStorage.setItem('p1_bright',String(b1));
-    renderMain(); queueMain(b1,t1);
-  });
-
-  var tempDragging=false, tempPointerId=null;
-  function isOnTempThumb(e){
-    var r=tempHit.getBoundingClientRect();
-    var norm=(clamp(tempK,TEMP_MIN,TEMP_MAX)-TEMP_MIN)/(TEMP_MAX-TEMP_MIN);
-    var p=tempPoint(TEMP_START+TEMP_SPAN*norm);
-    var tx=r.left+(p.x/240)*r.width;
-    var ty=r.top+(p.y/240)*r.height;
-    var tol=e.pointerType==='touch'?24:14;
-    return Math.hypot(e.clientX-tx,e.clientY-ty)<=tol;
-  }
-  function tempPointerToKelvin(e){
-    var r=tempHit.getBoundingClientRect();
-    var x=(e.clientX-r.left)/r.width*240-TEMP_CX;
-    var y=(e.clientY-r.top)/r.height*240-TEMP_CY;
-    var angle=(Math.atan2(x,-y)*180/Math.PI+360)%360;
-    var ext=angle<180?angle+360:angle;
-    ext=clamp(ext,TEMP_START,TEMP_START+TEMP_SPAN);
-    var norm=(ext-TEMP_START)/TEMP_SPAN;
-    return Math.round((TEMP_MIN+norm*(TEMP_MAX-TEMP_MIN))/100)*100;
-  }
-  tempHit.addEventListener('pointerdown', function(e){
-    if(b1<=0||tempDragging||!isOnTempThumb(e)) return;
-    e.preventDefault(); tempDragging=true; tempPointerId=e.pointerId;
-    tempHit.setPointerCapture(e.pointerId);
-  });
-  tempHit.addEventListener('pointermove', function(e){
-    if(!tempDragging||e.pointerId!==tempPointerId) return;
-    e.preventDefault();
-    tempK=clamp(tempPointerToKelvin(e),TEMP_MIN,TEMP_MAX);
-    t1=kelvinToTone(tempK);
-    localStorage.setItem('p1_tone',String(t1));
-    renderMain(); queueMain(b1,t1);
-  });
-  function stopTempDrag(e){
-    if(e.pointerId!==tempPointerId) return;
-    tempDragging=false; tempPointerId=null;
-    if(tempHit.hasPointerCapture(e.pointerId)) tempHit.releasePointerCapture(e.pointerId);
-  }
-  ['pointerup','pointercancel','lostpointercapture'].forEach(function(t){
-    tempHit.addEventListener(t, stopTempDrag);
-  });
-  tempHit.addEventListener('keydown', function(e){
-    if(b1<=0) return;
-    var next=tempK, handled=true;
-    switch(e.key){
-      case 'ArrowLeft': case 'ArrowDown': next-=100; break;
-      case 'ArrowRight': case 'ArrowUp': next+=100; break;
-      case 'Home': next=TEMP_MIN; break;
-      case 'End': next=TEMP_MAX; break;
-      default: handled=false;
-    }
-    if(!handled) return;
-    e.preventDefault();
-    tempK=clamp(next,TEMP_MIN,TEMP_MAX);
-    t1=kelvinToTone(tempK);
-    localStorage.setItem('p1_tone',String(t1));
-    renderMain(); queueMain(b1,t1);
-  });
-
-  toggleMain.addEventListener('click', function(){
-    if(b1>0){
-      lastB1=b1;
-      localStorage.setItem('p1_lastBright',String(b1));
-      b1=0;
-    } else {
-      b1=lastB1||70;
-    }
-    localStorage.setItem('p1_bright',String(b1));
+  toggleMain.addEventListener('click', function(e){
+    e.stopPropagation();
+    if(b1>0){ lastB1=b1; b1=0; } else { b1=lastB1>0?lastB1:70; }
     renderMain(); queueMain(b1,t1);
   });
 
@@ -722,10 +866,7 @@ body{
   var toggleAcc=cardAcc.querySelector('.toggle');
 
   trackAcc.setAttribute('d', arcPath(START, START+SPAN));
-
-  var cur2=parseInt(localStorage.getItem('exec_brightness')||'70',10);
-  if(isNaN(cur2)||cur2<0||cur2>100) cur2=70;
-  var lastNonZero2=cur2>0?cur2:70;
+  var cur2=45.0, lastNonZero2=45.0;
 
   function renderAcc(){
     var on=cur2>0;
@@ -734,17 +875,78 @@ body{
     toggleAcc.setAttribute('aria-pressed', on?'true':'false');
     statTxtAcc.textContent = on?'Вкл':'Выкл';
 
-    var angle=START+SPAN*cur2/100;
+    var angle=START+SPAN*(cur2/100);
     var p=point(angle);
-    progAcc.setAttribute('d', cur2===0 ? 'M '+point(START).x+' '+point(START).y : arcPath(START,angle));
+    progAcc.setAttribute('d', cur2<=0 ? 'M '+point(START).x+' '+point(START).y : arcPath(START,angle));
     thumbAcc.setAttribute('cx',p.x); thumbAcc.setAttribute('cy',p.y);
-    valAcc.innerHTML=cur2+'<span>%</span>';
-    statValAcc.textContent=cur2+'%';
-    dialAcc.setAttribute('aria-valuenow', String(cur2));
 
-    var level=(on?cur2:0)/100;
+    var shown=Math.round(cur2);
+    valAcc.innerHTML=shown+'<span>%</span>';
+    statValAcc.textContent=shown+'%';
+    dialAcc.setAttribute('aria-valuenow', String(shown));
+
+    var level=(on?clamp(cur2/100,0,1):0);
     document.body.style.setProperty('--accent-level', String(Math.max(.04,level)));
   }
+
+  var dragging2=false, activePointerId2=null;
+  var drag2StartValue=0, drag2PrevAngle=0, drag2Accum=0;
+
+  function isOnThumb2(e){
+    var r=dialAcc.getBoundingClientRect();
+    var p=point(START+SPAN*(cur2/100));
+    var tx=r.left+(p.x/240)*r.width;
+    var ty=r.top+(p.y/240)*r.height;
+    var tol=e.pointerType==='touch'?28:16;
+    return Math.hypot(e.clientX-tx,e.clientY-ty)<=tol;
+  }
+  dialAcc.addEventListener('pointerdown', function(e){
+    if(dragging2||!isOnThumb2(e)) return;
+    e.preventDefault();
+    dragging2=true; activePointerId2=e.pointerId;
+    drag2StartValue=cur2;
+    drag2PrevAngle=pointerAngleDeg(e, dialAcc);
+    drag2Accum=0;
+    dialAcc.setPointerCapture(e.pointerId);
+  });
+  dialAcc.addEventListener('pointermove', function(e){
+    if(!dragging2||e.pointerId!==activePointerId2) return;
+    e.preventDefault();
+    var a = pointerAngleDeg(e, dialAcc);
+    drag2Accum += angleDelta(a, drag2PrevAngle);
+    drag2PrevAngle = a;
+    var nv = drag2StartValue + (drag2Accum / SPAN) * 100;
+    cur2 = clamp(nv, 0, 100);
+    if(cur2>0) lastNonZero2=cur2;
+    renderAcc();
+    queueAccLive(cur2);
+  });
+  function stopAccDrag(e){
+    if(e.pointerId!==activePointerId2) return;
+    dragging2=false; activePointerId2=null;
+    if(dialAcc.hasPointerCapture(e.pointerId)) dialAcc.releasePointerCapture(e.pointerId);
+    queueAcc(cur2);
+  }
+  ['pointerup','pointercancel','lostpointercapture'].forEach(function(t){
+    dialAcc.addEventListener(t, stopAccDrag);
+  });
+  dialAcc.addEventListener('keydown', function(e){
+    var next=cur2, handled=true;
+    switch(e.key){
+      case 'ArrowUp': case 'ArrowRight': next+=1; break;
+      case 'ArrowDown': case 'ArrowLeft': next-=1; break;
+      case 'PageUp': next+=10; break;
+      case 'PageDown': next-=10; break;
+      case 'Home': next=0; break;
+      case 'End': next=100; break;
+      default: handled=false;
+    }
+    if(!handled) return;
+    e.preventDefault();
+    cur2=clamp(next,0,100);
+    if(cur2>0) lastNonZero2=cur2;
+    renderAcc(); queueAcc(cur2);
+  });
 
   var pending2=null, inFlight2=false;
   function sendAccNow(percent){
@@ -762,74 +964,62 @@ body{
     pending2=v;
     if(!inFlight2){ var x=pending2; pending2=null; sendAccNow(x); }
   }
+  var lastSendAccMs=0;
+  function queueAccLive(percent){
+    var now=Date.now();
+    if(now-lastSendAccMs<90) return;
+    lastSendAccMs=now;
+    queueAcc(percent);
+  }
 
-  var dragging2=false, activePointerId2=null;
-  function isOnThumb2(e){
-    var r=dialAcc.getBoundingClientRect();
-    var p=point(START+SPAN*cur2/100);
-    var tx=r.left+(p.x/240)*r.width;
-    var ty=r.top+(p.y/240)*r.height;
-    var tol=e.pointerType==='touch'?25:15;
-    return Math.hypot(e.clientX-tx,e.clientY-ty)<=tol;
-  }
-  function pointerToValue2(e){
-    var r=dialAcc.getBoundingClientRect();
-    var x=(e.clientX-r.left)/r.width*240-CENTER;
-    var y=(e.clientY-r.top)/r.height*240-CENTER;
-    var angle=(Math.atan2(x,-y)*180/Math.PI+360)%360;
-    var delta=(angle-START+360)%360;
-    if(delta>SPAN) return ((360-delta)<(delta-SPAN))?0:100;
-    return clamp(Math.round(delta/SPAN*100),0,100);
-  }
-  dialAcc.addEventListener('pointerdown', function(e){
-    if(cur2<=0||dragging2||!isOnThumb2(e)) return;
-    e.preventDefault(); dragging2=true; activePointerId2=e.pointerId;
-    dialAcc.setPointerCapture(e.pointerId);
-  });
-  dialAcc.addEventListener('pointermove', function(e){
-    if(!dragging2||e.pointerId!==activePointerId2) return;
-    e.preventDefault();
-    cur2=pointerToValue2(e);
-    if(cur2>0) lastNonZero2=cur2;
-    localStorage.setItem('exec_brightness',String(cur2));
-    renderAcc(); queueAcc(cur2);
-  });
-  function stopAccDrag(e){
-    if(e.pointerId!==activePointerId2) return;
-    dragging2=false; activePointerId2=null;
-    if(dialAcc.hasPointerCapture(e.pointerId)) dialAcc.releasePointerCapture(e.pointerId);
-  }
-  ['pointerup','pointercancel','lostpointercapture'].forEach(function(t){
-    dialAcc.addEventListener(t, stopAccDrag);
-  });
-  dialAcc.addEventListener('keydown', function(e){
-    if(cur2<=0) return;
-    var next=cur2, handled=true;
-    switch(e.key){
-      case 'ArrowUp': case 'ArrowRight': next+=1; break;
-      case 'ArrowDown': case 'ArrowLeft': next-=1; break;
-      case 'PageUp': next+=10; break;
-      case 'PageDown': next-=10; break;
-      case 'Home': next=0; break;
-      case 'End': next=100; break;
-      default: handled=false;
-    }
-    if(!handled) return;
-    e.preventDefault();
-    cur2=clamp(next,0,100);
-    if(cur2>0) lastNonZero2=cur2;
-    localStorage.setItem('exec_brightness',String(cur2));
-    renderAcc(); queueAcc(cur2);
-  });
-
-  toggleAcc.addEventListener('click', function(){
+  toggleAcc.addEventListener('click', function(e){
+    e.stopPropagation();
     if(cur2>0){ lastNonZero2=cur2; cur2=0; }
-    else { cur2=lastNonZero2||70; }
-    localStorage.setItem('exec_brightness',String(cur2));
+    else { cur2=lastNonZero2>0?lastNonZero2:70; }
     renderAcc(); queueAcc(cur2);
+  });
+
+  var btnIN1 = document.getElementById('btnIN1');
+  var btnIN2 = document.getElementById('btnIN2');
+  var st1 = false, st2 = false;
+
+  function renderButtons(){
+    btnIN1.classList.toggle('on', st1);
+    btnIN1.setAttribute('aria-pressed', st1 ? 'true' : 'false');
+    btnIN2.classList.toggle('on', st2);
+    btnIN2.setAttribute('aria-pressed', st2 ? 'true' : 'false');
+  }
+  function sendIn(idx, val){
+    var url = '/in' + idx + '?val=' + (val ? 1 : 0) + '&_=' + Date.now();
+    return fetch(url,{cache:'no-store'});
+  }
+  btnIN1.addEventListener('click', function(e){
+    e.stopPropagation();
+    var prev = st1;
+    st1 = !st1;
+    renderButtons();
+    sendIn(1, st1).then(function(r){
+      if(!r.ok) throw 0;
+    }).catch(function(){
+      st1 = prev;
+      renderButtons();
+    });
+  });
+  btnIN2.addEventListener('click', function(e){
+    e.stopPropagation();
+    var prev = st2;
+    st2 = !st2;
+    renderButtons();
+    sendIn(2, st2).then(function(r){
+      if(!r.ok) throw 0;
+    }).catch(function(){
+      st2 = prev;
+      renderButtons();
+    });
   });
 
   function syncMain(){
+    if(dragging || tempDragging) return;
     fetch('/status?_='+Date.now(),{cache:'no-store'})
       .then(function(r){ return r.json(); })
       .then(function(d){
@@ -838,30 +1028,49 @@ body{
           t1=clamp(d.tone,0,100);
           tempK=toneToKelvin(t1);
         }
-        localStorage.setItem('p1_bright',String(b1));
-        localStorage.setItem('p1_tone',String(t1));
-        if(b1>0){ lastB1=b1; localStorage.setItem('p1_lastBright',String(b1)); }
+        if(b1>0) lastB1=b1;
         renderMain();
       })
       .catch(function(){});
   }
   function syncAcc(){
+    if(dragging2) return;
     fetch(EXECUTOR+'/status?_='+Date.now(),{cache:'no-store'})
       .then(function(r){ return r.json(); })
       .then(function(d){
         if(typeof d.val==='number') cur2=clamp(d.val,0,100);
-        localStorage.setItem('exec_brightness',String(cur2));
         if(cur2>0) lastNonZero2=cur2;
         renderAcc();
+      })
+      .catch(function(){});
+  }
+  function syncButtons(){
+    fetch('/status?_='+Date.now(),{cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if(typeof d.in1==='boolean') st1=d.in1;
+        if(typeof d.in2==='boolean') st2=d.in2;
+        renderButtons();
       })
       .catch(function(){});
   }
 
   renderMain();
   renderAcc();
+  renderButtons();
   syncMain();
   syncAcc();
-  setInterval(function(){ syncMain(); syncAcc(); }, 30000);
+  syncButtons();
+
+  document.addEventListener('visibilitychange', function(){
+    if(!document.hidden){ syncMain(); syncAcc(); syncButtons(); }
+  });
+  window.addEventListener('focus', function(){
+    syncMain(); syncAcc(); syncButtons();
+  });
+  setInterval(function(){
+    if(!document.hidden){ syncMain(); syncButtons(); }
+  }, 60000);
 })();
 </script>
 </body>
@@ -894,19 +1103,41 @@ void handleSet() {
   if (!hasBright && !hasTone) { server.send(400, "text/plain", "Missing bright/tone"); return; }
 
   if (hasBright) {
-    String s = server.arg("bright");
-    int v = s.toInt();
-    if (s.length() == 0 || v < 0 || v > 100) { server.send(400, "text/plain", "Bad bright"); return; }
+    int v;
+    if (!parsePercent(server.arg("bright"), v)) { server.send(400, "text/plain", "Bad bright"); return; }
     brightPercent = v;
   }
   if (hasTone) {
-    String s = server.arg("tone");
-    int v = s.toInt();
-    if (s.length() == 0 || v < 0 || v > 100) { server.send(400, "text/plain", "Bad tone"); return; }
+    int v;
+    if (!parsePercent(server.arg("tone"), v)) { server.send(400, "text/plain", "Bad tone"); return; }
     tonePercent = v;
   }
 
+  if (brightPercent > 0) lastBrightCache = brightPercent;
+
   applyLight();
+  lastSetMs   = millis();
+  savePending = true;
+  server.send(200, "text/plain", "OK");
+}
+
+void handleIn1() {
+  sendCORS();
+  bool v;
+  if (!parseBit(server.arg("val"), v)) { server.send(400, "text/plain", "Bad val"); return; }
+  in1State = v;
+  applyButtons();
+  lastSetMs   = millis();
+  savePending = true;
+  server.send(200, "text/plain", "OK");
+}
+
+void handleIn2() {
+  sendCORS();
+  bool v;
+  if (!parseBit(server.arg("val"), v)) { server.send(400, "text/plain", "Bad val"); return; }
+  in2State = v;
+  applyButtons();
   lastSetMs   = millis();
   savePending = true;
   server.send(200, "text/plain", "OK");
@@ -919,6 +1150,8 @@ void handleStatus() {
                 ",\"cold\":"       + String(coldPercent)   +
                 ",\"warm\":"       + String(warmPercent)   +
                 ",\"lastBright\":" + String(getLastBright()) +
+                ",\"in1\":"        + (in1State ? "true" : "false") +
+                ",\"in2\":"        + (in2State ? "true" : "false") +
                 ",\"wifi\":"       + String(WiFi.status()) +
                 ",\"ip\":\""       + WiFi.localIP().toString() + "\"}";
   server.send(200, "application/json", json);
@@ -935,23 +1168,37 @@ void setup() {
   delay(200);
   Serial.println();
   Serial.println("=====================================");
-  Serial.println("   ГОСТИНАЯ — 2 MOSFET (D5/D6)");
+  Serial.println(" Wemos D1 Mini (ESP8266): СВЕТ + BTN");
+  Serial.println(" D5=PWM cold, D6=PWM warm, D1=IN1(окно), D2=IN2(ёлка)");
   Serial.println("=====================================");
 
+  analogWriteRange(PWM_RANGE);
+  analogWriteFreq(PWM_FREQ);
   pinMode(PIN_COLD, OUTPUT);
   pinMode(PIN_WARM, OUTPUT);
-  analogWriteRange(PWM_RANGE);
-  analogWriteFreq(2000);
+  analogWrite(PIN_COLD, 0);
+  analogWrite(PIN_WARM, 0);
+  delayMicroseconds(1000);
+  analogWrite(PIN_COLD, 0);
+  analogWrite(PIN_WARM, 0);
+
+  pinMode(PIN_IN1, OUTPUT);
+  pinMode(PIN_IN2, OUTPUT);
+  digitalWrite(PIN_IN1, LOW);
+  digitalWrite(PIN_IN2, LOW);
 
   EEPROM.begin(512);
   loadAll();
   applyLight();
+  applyButtons();
 
   server.on("/",              handleRoot);
   server.on("/set",           handleSet);
   server.on("/status",        handleStatus);
-  server.on("/icon2.svg",     handleIcon); // Изменен путь на icon2.svg
+  server.on("/icon2.svg",     handleIcon);
   server.on("/manifest.json", handleManifest);
+  server.on("/in1",           handleIn1);
+  server.on("/in2",           handleIn2);
   server.onNotFound(handleNotFound);
   server.begin();
   Serial.println("[HTTP] Server started");
@@ -959,8 +1206,6 @@ void setup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  WiFi.setOutputPower(20.5);
 
   if (!WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1, DNS2)) {
     Serial.println("[WiFi] config() FAILED — будет DHCP");
